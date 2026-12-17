@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "gradient-text",
+        "value": "*",
+        "files": [
+          "frontend/src/assets/styles.css"
+        ],
+        "createdAt": "2026-12-17T19:15:28.656Z",
+        "reason": "Claude: rainbow text is the pre-existing IP-gated easter egg mode (EASTER_EGG_IPS), not product UI"
+      }
+    ]
+  }
+}

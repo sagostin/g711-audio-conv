@@ -7,15 +7,24 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"time"
 
-	"tops-audio-conv/handlers"
-	"tops-audio-conv/middleware"
+	"g711-audio-conv/handlers"
+	"g711-audio-conv/middleware"
 )
 
 func main() {
 	// Configuration from environment
 	port := getEnv("PORT", "8080")
 	proxyHeader := getEnv("PROXY_HEADER", "X-Forwarded-For")
+	// Who may set the proxy header. "private" = loopback + private ranges
+	// (Docker networks). Set to the proxy's IP/CIDR to tighten, or "none".
+	trustedProxies := getEnv("TRUSTED_PROXIES", "private")
+	if strings.EqualFold(trustedProxies, "none") {
+		trustedProxies = ""
+	}
+	middleware.ConfigureClientIP(proxyHeader, trustedProxies)
 	maxUploadMB := getEnvInt("MAX_UPLOAD_MB", 200)
 	staticDir := getEnv("STATIC_DIR", "./static")
 	conversionsDir := getEnv("CONVERSIONS_DIR", "./conversions")
@@ -31,7 +40,8 @@ func main() {
 	mux.HandleFunc("/api/convert/bulk", handlers.BulkConvertHandler(int64(maxUploadMB)))
 	mux.HandleFunc("/api/formats", handlers.FormatsHandler)
 	mux.HandleFunc("/api/prefixes", handlers.PrefixesHandler)
-	mux.HandleFunc("/api/session", handlers.SessionHandler(proxyHeader))
+	mux.HandleFunc("/api/session", handlers.SessionHandler())
+	mux.HandleFunc("/api/config", handlers.ConfigHandler(int64(maxUploadMB)))
 
 	// Serve Vue static files in production
 	if _, err := os.Stat(staticDir); err == nil {
@@ -49,14 +59,20 @@ func main() {
 	}
 
 	// Apply middleware
-	handler := middleware.LoggingMiddleware(proxyHeader)(corsMiddleware(mux))
+	handler := middleware.LoggingMiddleware()(corsMiddleware(mux))
 
 	log.Printf("Starting Audio Converter on :%s", port)
-	log.Printf("Proxy header: %s", proxyHeader)
+	log.Printf("Proxy header: %s (trusted proxies: %s)", proxyHeader, trustedProxies)
 	log.Printf("Max upload size: %d MB", maxUploadMB)
 	log.Printf("Conversions dir: %s", conversionsDir)
 
-	if err := http.ListenAndServe(":"+port, handler); err != nil {
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("Server error: %v", err)
 	}
 }
@@ -67,7 +83,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-		w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, X-File-Type, X-Normalization-DB, X-Job-ID, X-Input-Loudness, X-Input-Peak, X-Input-LRA, X-Output-Loudness, X-Output-Peak, X-Output-LRA")
+		w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, X-File-Type, X-Preset, X-Normalization-DB, X-Job-ID, X-Input-Loudness, X-Input-Peak, X-Input-LRA, X-Output-Loudness, X-Output-Peak, X-Output-LRA")
 
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusOK)

@@ -5,13 +5,15 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
-	"tops-audio-conv/converter"
+	"g711-audio-conv/converter"
 )
 
 const defaultMaxBulkUploadBytes = 200 * 1024 * 1024 // 200MB
@@ -44,8 +46,8 @@ func BulkConvertHandler(maxUploadMB int64) http.HandlerFunc {
 
 		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 
-		if err := r.ParseMultipartForm(maxBytes); err != nil {
-			http.Error(w, fmt.Sprintf("File too large or invalid form: %v", err), http.StatusBadRequest)
+		if err := r.ParseMultipartForm(32 << 20); err != nil {
+			http.Error(w, uploadError(err, maxUploadMB), http.StatusRequestEntityTooLarge)
 			return
 		}
 		defer r.MultipartForm.RemoveAll()
@@ -77,7 +79,7 @@ func BulkConvertHandler(maxUploadMB int64) http.HandlerFunc {
 		log.Printf("Job %s: bulk conversion from %s", jobID, header.Filename)
 
 		// Save uploaded ZIP
-		zipPath := filepath.Join(jobDir, header.Filename)
+		zipPath := filepath.Join(jobDir, "upload.zip")
 		dst, err := os.Create(zipPath)
 		if err != nil {
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
@@ -91,7 +93,7 @@ func BulkConvertHandler(maxUploadMB int64) http.HandlerFunc {
 		dst.Close()
 
 		// Extract ZIP
-		audioFiles, err := extractZip(zipPath, inputDir)
+		audioFiles, err := extractZip(zipPath, inputDir, maxBytes*4)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("Failed to extract ZIP: %v", err), http.StatusBadRequest)
 			return
@@ -102,8 +104,50 @@ func BulkConvertHandler(maxUploadMB int64) http.HandlerFunc {
 			return
 		}
 
-		// Convert each file and build log
+		// Convert files in parallel; the converter's global slot pool bounds
+		// how many ffmpeg processes actually run at once.
 		format := converter.Formats[opts.Format]
+		type fileResult struct {
+			lines []string
+			ok    bool
+		}
+		results := make([]fileResult, len(audioFiles))
+		var wg sync.WaitGroup
+		for i, audioFile := range audioFiles {
+			wg.Add(1)
+			go func(i int, audioFile string) {
+				defer wg.Done()
+				baseName := filepath.Base(audioFile)
+				fileOpts := opts
+				var fileType converter.FileType
+				fileOpts.TargetDB, fileType = opts.resolveTarget(baseName)
+				outName := outputName(baseName, fileType, format.Extension)
+				fileOpts.InputPath = audioFile
+				fileOpts.OutputPath = filepath.Join(outputDir, outName)
+
+				result := converter.Convert(r.Context(), fileOpts.ConvertOptions)
+				if !result.Success {
+					results[i] = fileResult{lines: []string{
+						fmt.Sprintf("[FAIL] %s", baseName),
+						fmt.Sprintf("       Error: %s", friendlyError(result.Error)),
+					}}
+					return
+				}
+				lines := []string{
+					fmt.Sprintf("[OK]  %s", baseName),
+					fmt.Sprintf("      Type: %s | Target: %.1f dB | Output: %s", fileType.Description, fileOpts.TargetDB, outName),
+				}
+				if result.InputErr == nil {
+					lines = append(lines, fmt.Sprintf("      INPUT  — %s", result.InputStats.FormatStats()))
+				}
+				if outStats, err := converter.AnalyzeAudio(r.Context(), fileOpts.OutputPath); err == nil {
+					lines = append(lines, fmt.Sprintf("      OUTPUT — %s", outStats.FormatStats()))
+				}
+				results[i] = fileResult{lines: lines, ok: true}
+			}(i, audioFile)
+		}
+		wg.Wait()
+
 		var logEntries []string
 		logEntries = append(logEntries, "=== Audio Converter — Conversion Log ===")
 		logEntries = append(logEntries, fmt.Sprintf("Job ID: %s", jobID))
@@ -113,71 +157,16 @@ func BulkConvertHandler(maxUploadMB int64) http.HandlerFunc {
 		logEntries = append(logEntries, fmt.Sprintf("Normalization: %v", opts.Normalize))
 		logEntries = append(logEntries, fmt.Sprintf("Bandpass: %v (%.0fHz - %.0fHz)", opts.Bandpass, opts.BandpassLow, opts.BandpassHigh))
 		logEntries = append(logEntries, fmt.Sprintf("Total Files: %d", len(audioFiles)))
-		logEntries = append(logEntries, "")
-		logEntries = append(logEntries, "--- Per-File Results ---")
-		logEntries = append(logEntries, "")
+		logEntries = append(logEntries, "", "--- Per-File Results ---", "")
 
-		successCount := 0
-		failCount := 0
-
-		for _, audioFile := range audioFiles {
-			baseName := filepath.Base(audioFile)
-			fileType := converter.DetectPrefix(baseName)
-
-			// Build per-file options
-			fileOpts := opts
-			fileOpts.InputPath = audioFile
-			nameNoExt := strings.TrimSuffix(baseName, filepath.Ext(baseName))
-			// Strip the detected prefix (e.g. aa_, mbx_, moh_)
-			if fileType.Prefix != "" && strings.HasPrefix(strings.ToLower(nameNoExt), fileType.Prefix) {
-				nameNoExt = nameNoExt[len(fileType.Prefix):]
-			}
-			ts := time.Now().Format("20060102-150405")
-			outputName := nameNoExt + "_c-" + ts + format.Extension
-			fileOpts.OutputPath = filepath.Join(outputDir, outputName)
-
-			if fileOpts.Normalize {
-				// Recognized prefix overrides manual target; manual slider is fallback for unknown files
-				if fileType.Prefix != "" {
-					fileOpts.TargetDB = fileType.TargetDB
-				}
-			}
-
-			// Analyze input audio
-			inputStats, inputErr := converter.AnalyzeAudio(audioFile)
-			if inputErr != nil {
-				log.Printf("Job %s: INPUT analysis failed for %s — %v", jobID, baseName, inputErr)
-			} else {
-				log.Printf("Job %s: INPUT  [%s] — %s", jobID, baseName, inputStats.FormatStats())
-			}
-
-			result := converter.Convert(fileOpts)
-
-			if result.Success {
+		successCount, failCount := 0, 0
+		for _, fr := range results {
+			if fr.ok {
 				successCount++
-
-				// Analyze output audio
-				outputStats, outputErr := converter.AnalyzeAudio(fileOpts.OutputPath)
-				if outputErr != nil {
-					log.Printf("Job %s: OUTPUT analysis failed for %s — %v", jobID, baseName, outputErr)
-				} else {
-					log.Printf("Job %s: OUTPUT [%s] — %s", jobID, baseName, outputStats.FormatStats())
-				}
-
-				logEntries = append(logEntries, fmt.Sprintf("[OK]  %s", baseName))
-				logEntries = append(logEntries, fmt.Sprintf("      Type: %s | Target: %.1f dB | Output: %s",
-					fileType.Description, fileOpts.TargetDB, outputName))
-				if inputErr == nil {
-					logEntries = append(logEntries, fmt.Sprintf("      INPUT  — %s", inputStats.FormatStats()))
-				}
-				if outputErr == nil {
-					logEntries = append(logEntries, fmt.Sprintf("      OUTPUT — %s", outputStats.FormatStats()))
-				}
 			} else {
 				failCount++
-				logEntries = append(logEntries, fmt.Sprintf("[FAIL] %s", baseName))
-				logEntries = append(logEntries, fmt.Sprintf("       Error: %s", result.Error))
 			}
+			logEntries = append(logEntries, fr.lines...)
 			logEntries = append(logEntries, "")
 		}
 
@@ -200,7 +189,7 @@ func BulkConvertHandler(maxUploadMB int64) http.HandlerFunc {
 		}
 
 		// Send ZIP as download
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, outputZipName))
+		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": outputZipName}))
 		w.Header().Set("Content-Type", "application/zip")
 		w.Header().Set("X-Job-ID", jobID)
 
@@ -217,8 +206,10 @@ func BulkConvertHandler(maxUploadMB int64) http.HandlerFunc {
 	}
 }
 
-// extractZip extracts audio files from a ZIP archive to the target directory.
-func extractZip(zipPath, targetDir string) ([]string, error) {
+// extractZip extracts audio files from a ZIP archive to the target directory,
+// flattening folders. It stops if the uncompressed total exceeds maxTotal
+// (guards against zip bombs).
+func extractZip(zipPath, targetDir string, maxTotal int64) ([]string, error) {
 	reader, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return nil, err
@@ -226,44 +217,46 @@ func extractZip(zipPath, targetDir string) ([]string, error) {
 	defer reader.Close()
 
 	var audioFiles []string
+	var total int64
+	used := map[string]bool{}
 
 	for _, f := range reader.File {
-		// Skip directories and hidden files
-		if f.FileInfo().IsDir() || strings.HasPrefix(filepath.Base(f.Name), ".") {
+		base := filepath.Base(f.Name)
+		if f.FileInfo().IsDir() || strings.HasPrefix(base, ".") || strings.Contains(f.Name, "__MACOSX") {
 			continue
 		}
-
-		// Check if it's an audio file
-		ext := strings.ToLower(filepath.Ext(f.Name))
+		ext := strings.ToLower(filepath.Ext(base))
 		if !audioExtensions[ext] {
 			continue
 		}
 
-		// Extract file (flatten directory structure)
-		baseName := filepath.Base(f.Name)
-		destPath := filepath.Join(targetDir, baseName)
-
-		// Handle filename conflicts
-		if _, err := os.Stat(destPath); err == nil {
-			nameNoExt := strings.TrimSuffix(baseName, ext)
-			destPath = filepath.Join(targetDir, nameNoExt+"_dup"+ext)
+		// Unique destination name when folders contain the same filename.
+		name := base
+		for n := 2; used[strings.ToLower(name)]; n++ {
+			name = fmt.Sprintf("%s_%d%s", strings.TrimSuffix(base, filepath.Ext(base)), n, filepath.Ext(base))
 		}
+		used[strings.ToLower(name)] = true
+		destPath := filepath.Join(targetDir, name)
 
 		rc, err := f.Open()
 		if err != nil {
 			continue
 		}
-
 		outFile, err := os.Create(destPath)
 		if err != nil {
 			rc.Close()
 			continue
 		}
-
-		io.Copy(outFile, rc)
+		n, err := io.Copy(outFile, io.LimitReader(rc, maxTotal-total+1))
 		outFile.Close()
 		rc.Close()
-
+		total += n
+		if total > maxTotal {
+			return nil, fmt.Errorf("archive expands to more than %d MB", maxTotal/1024/1024)
+		}
+		if err != nil {
+			continue
+		}
 		audioFiles = append(audioFiles, destPath)
 	}
 

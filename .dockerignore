@@ -1,0 +1,19 @@
+# Keep the build context small and stop host artifacts leaking into the image.
+# Host node_modules in particular contain macOS-native binaries (esbuild,
+# rollup) that would overwrite the Linux ones installed by `npm ci`.
+.git
+.idea
+.vscode
+.junie
+.claude
+.impeccable
+.env
+.DS_Store
+**/node_modules
+frontend/dist
+backend/g711-server
+backend/server
+backend/conversions
+conversions
+*.log
+*.tmp

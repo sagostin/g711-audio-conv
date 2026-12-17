@@ -1,59 +1,39 @@
 package converter
 
 import (
+	"context"
 	"fmt"
-	"log"
-	"os"
-	"os/exec"
 	"strings"
+	"sync"
 )
 
 // OutputFormat defines a supported audio output format.
 type OutputFormat struct {
-	ID         string
-	Label      string
-	Extension  string
-	SampleRate int
-	Channels   int
-	Codec      string
-	ExtraArgs  []string
+	ID         string   `json:"id"`
+	Label      string   `json:"label"`
+	Extension  string   `json:"extension"`
+	SampleRate int      `json:"sampleRate"`
+	Channels   int      `json:"channels"`
+	Codec      string   `json:"codec"`
+	ExtraArgs  []string `json:"-"`
 }
 
-// Supported output formats.
-var Formats = map[string]OutputFormat{
-	"wav-pcm": {
-		ID:         "wav-pcm",
-		Label:      "Standard WAV (8kHz, 16-bit PCM)",
-		Extension:  ".wav",
-		SampleRate: 8000,
-		Channels:   1,
-		Codec:      "pcm_s16le",
-	},
-	"wav-ulaw": {
-		ID:         "wav-ulaw",
-		Label:      "G.711 µ-law WAV (8kHz)",
-		Extension:  ".wav",
-		SampleRate: 8000,
-		Channels:   1,
-		Codec:      "pcm_mulaw",
-	},
-	"wav-alaw": {
-		ID:         "wav-alaw",
-		Label:      "G.711 A-law WAV (8kHz)",
-		Extension:  ".wav",
-		SampleRate: 8000,
-		Channels:   1,
-		Codec:      "pcm_alaw",
-	},
-	"g722": {
-		ID:         "g722",
-		Label:      "G.722 (16kHz)",
-		Extension:  ".wav",
-		SampleRate: 16000,
-		Channels:   1,
-		Codec:      "g722",
-	},
+// formatList is the ordered list of supported output formats.
+var formatList = []OutputFormat{
+	{ID: "wav-pcm", Label: "Standard WAV (8kHz, 16-bit PCM)", Extension: ".wav", SampleRate: 8000, Channels: 1, Codec: "pcm_s16le"},
+	{ID: "wav-ulaw", Label: "G.711 µ-law WAV (8kHz)", Extension: ".wav", SampleRate: 8000, Channels: 1, Codec: "pcm_mulaw"},
+	{ID: "wav-alaw", Label: "G.711 A-law WAV (8kHz)", Extension: ".wav", SampleRate: 8000, Channels: 1, Codec: "pcm_alaw"},
+	{ID: "g722", Label: "G.722 (16kHz)", Extension: ".wav", SampleRate: 16000, Channels: 1, Codec: "g722"},
 }
+
+// Formats indexes the supported formats by ID.
+var Formats = func() map[string]OutputFormat {
+	m := make(map[string]OutputFormat, len(formatList))
+	for _, f := range formatList {
+		m[f.ID] = f
+	}
+	return m
+}()
 
 // ConvertOptions holds all conversion parameters.
 type ConvertOptions struct {
@@ -61,7 +41,7 @@ type ConvertOptions struct {
 	OutputPath   string
 	Format       string // format key from Formats map
 	Normalize    bool
-	TargetDB     float64 // normalization target in dB
+	TargetDB     float64 // normalization target (peak, dBFS)
 	Bandpass     bool
 	BandpassLow  float64 // highpass cutoff Hz
 	BandpassHigh float64 // lowpass cutoff Hz
@@ -78,18 +58,22 @@ type ConvertResult struct {
 	BandpassHigh float64
 	Error        string
 	FFmpegCmd    string
-	InputStats   AudioStats
-	OutputStats  AudioStats
+	InputStats   AudioStats // the source file as uploaded
+	InputErr     error
 }
 
-// Convert runs ffmpeg to convert an audio file with the given options.
-// When normalization is enabled, it uses a two-pass approach:
+// Convert converts an audio file with the given options.
 //
-//	Pass 1: AnalyzeAudio() measures input loudness stats
-//	Pass 2: Feeds measured values into loudnorm with linear=true for precise normalization
+// The signal is first shaped into its final form (mono, target sample rate,
+// optional bandpass). When normalizing, that shaped signal is measured and a
+// single linear gain is applied so the output peak lands on the target.
+// Measuring after shaping matters: downmixing, resampling to 8kHz and
+// band-limiting all change the peak, so measuring the raw input misses the
+// target by several dB.
 //
-// This avoids single-pass dynamic mode which can alter the audio's dynamic range.
-func Convert(opts ConvertOptions) ConvertResult {
+// The output is muxed as a bare RIFF/WAVE (fmt + data chunks, no LIST/INFO
+// metadata) in the same pass, for strict parsers such as Yealink phones.
+func Convert(ctx context.Context, opts ConvertOptions) ConvertResult {
 	result := ConvertResult{
 		Format:       opts.Format,
 		TargetDB:     opts.TargetDB,
@@ -101,122 +85,99 @@ func Convert(opts ConvertOptions) ConvertResult {
 	format, ok := Formats[opts.Format]
 	if !ok {
 		format = Formats["wav-pcm"]
-		result.Format = "wav-pcm"
+		result.Format = format.ID
 	}
 
-	// Build filter chain
-	var filters []string
-
-	// Linear normalization via volume + hard limiter
-	if opts.Normalize {
-		// Pass 1: Measure input loudness statistics
-		inputStats, err := AnalyzeAudio(opts.InputPath)
-		if err != nil {
-			// Fall back to simple loudnorm if measurement fails
-			filters = append(filters, fmt.Sprintf("loudnorm=I=%.1f:TP=-1.5:LRA=11", opts.TargetDB))
-		} else {
-			result.InputStats = inputStats
-			// Apply exact linear gain + hard limiter (no LRA tolerance)
-			filters = append(filters, BuildNormalizationFilters(inputStats, opts.TargetDB)...)
-		}
+	// Shape: downmix + resample, then band-limit. The sample format is pinned
+	// so ffmpeg negotiates the same downmix in the measuring pass and the
+	// encoding pass; left free, the two passes can differ by 3 dB on stereo
+	// input and the ceiling then hard-clips the difference.
+	filters := []string{
+		fmt.Sprintf("aresample=%d", format.SampleRate),
+		fmt.Sprintf("aformat=sample_fmts=dbl:channel_layouts=%s", channelLayout(format.Channels)),
 	}
-
-	// Bandpass filter (highpass + lowpass) — always last, as final cleanup step
 	if opts.Bandpass {
-		low := opts.BandpassLow
-		high := opts.BandpassHigh
+		low, high := opts.BandpassLow, opts.BandpassHigh
 		if low <= 0 {
-			low = 300 // telephony default
+			low = 300
 		}
 		if high <= 0 {
-			high = 3400 // telephony default
+			high = 3400
 		}
-		result.BandpassLow = low
-		result.BandpassHigh = high
-		filters = append(filters, fmt.Sprintf("highpass=f=%.0f", low))
-		filters = append(filters, fmt.Sprintf("lowpass=f=%.0f", high))
+		// The lowpass can't exceed Nyquist for the output rate.
+		if nyq := float64(format.SampleRate) / 2; high >= nyq {
+			high = nyq - 1
+		}
+		result.BandpassLow, result.BandpassHigh = low, high
+		filters = append(filters,
+			fmt.Sprintf("highpass=f=%.0f", low),
+			fmt.Sprintf("lowpass=f=%.0f", high),
+		)
 	}
 
-	// Build ffmpeg command
+	// Measure the source (for reporting) and, when normalizing, the shaped
+	// signal (for the gain) concurrently.
+	var wg sync.WaitGroup
+	var shaped AudioStats
+	var shapedErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		result.InputStats, result.InputErr = AnalyzeAudio(ctx, opts.InputPath)
+	}()
+	if opts.Normalize {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			shaped, shapedErr = analyzeWithFilters(ctx, opts.InputPath, filters)
+		}()
+	}
+	wg.Wait()
+
+	if opts.Normalize {
+		if shapedErr != nil {
+			result.Error = fmt.Sprintf("could not measure audio level: %v", shapedErr)
+			return result
+		}
+		filters = append(filters, BuildNormalizationFilters(shaped, opts.TargetDB)...)
+	}
+
 	args := []string{
-		"-y", // overwrite output
+		"-y",
 		"-i", opts.InputPath,
-	}
-
-	// Add filter chain
-	if len(filters) > 0 {
-		args = append(args, "-af", strings.Join(filters, ","))
-	}
-
-	// Add codec and format options
-	args = append(args,
+		"-map", "0:a:0", // first audio stream only (drops cover art, video)
+		"-af", strings.Join(filters, ","),
 		"-ar", fmt.Sprintf("%d", format.SampleRate),
 		"-ac", fmt.Sprintf("%d", format.Channels),
-		"-acodec", format.Codec,
-	)
-
-	// Add any extra args for the format
+		"-c:a", format.Codec,
+		"-map_metadata", "-1",
+		"-fflags", "+bitexact",
+		"-flags:a", "+bitexact",
+	}
 	args = append(args, format.ExtraArgs...)
-
-	// Output path
-	args = append(args, opts.OutputPath)
+	args = append(args, "-f", "wav", opts.OutputPath)
 
 	result.FFmpegCmd = "ffmpeg " + strings.Join(args, " ")
 
-	// Execute ffmpeg (pass 2 when normalizing, or single pass otherwise)
-	cmd := exec.Command("ffmpeg", args...)
-	output, err := cmd.CombinedOutput()
+	output, err := runFFmpeg(ctx, args...)
 	if err != nil {
-		result.Success = false
-		result.Error = fmt.Sprintf("ffmpeg error: %v\nOutput: %s", err, string(output))
+		result.Error = fmt.Sprintf("ffmpeg error: %v\n%s", err, tail(output))
 		return result
 	}
 
 	result.Success = true
 	result.OutputPath = opts.OutputPath
-
-	// Post-process WAV outputs to strip any stray LIST/INFO/ID3 chunks
-	// that may have been in the input file, producing a clean fmt → data layout.
-	// This is critical for strict WAV parsers (e.g., Yealink ringtone player).
-	if strings.HasPrefix(format.ID, "wav-") {
-		if err := cleanWav(opts.OutputPath); err != nil {
-			log.Printf("cleanWav warning: %v", err)
-		}
-	}
-
 	return result
 }
 
-// cleanWav re-muxes a WAV file to strip all metadata chunks (LIST/INFO/ID3, etc.)
-// while keeping the audio stream intact. This produces a clean fmt → data chunk
-// layout without re-encoding the audio.
-func cleanWav(path string) error {
-	tmpPath := path + ".clean.tmp"
-	args := []string{
-		"-y",
-		"-i", path,
-		"-map_metadata", "-1",
-		"-fflags", "+bitexact",
-		"-c:a", "copy",
-		"-f", "wav",
-		tmpPath,
+func channelLayout(n int) string {
+	if n == 2 {
+		return "stereo"
 	}
-	cmd := exec.Command("ffmpeg", args...)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("cleanWav ffmpeg: %v\nOutput: %s", err, string(output))
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("cleanWav rename: %v", err)
-	}
-	return nil
+	return "mono"
 }
 
-// GetFormatList returns all available formats for the API.
+// GetFormatList returns all available formats in display order.
 func GetFormatList() []OutputFormat {
-	list := make([]OutputFormat, 0, len(Formats))
-	for _, f := range Formats {
-		list = append(list, f)
-	}
-	return list
+	return append([]OutputFormat(nil), formatList...)
 }

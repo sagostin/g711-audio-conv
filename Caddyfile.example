@@ -1,0 +1,37 @@
+# Example site block for an external Caddy in front of the audio converter.
+# Paste into your Caddyfile and replace the hostname and upstream address.
+#
+# On the converter side set TRUSTED_PROXIES to this Caddy server's IP so the
+# client IP it forwards is believed (and nobody else's is).
+#
+# If yet another proxy/CDN sits in front of this Caddy, add a global option:
+#   { servers { trusted_proxies static <its ranges> } }
+
+audio.example.com {
+	# Keep in step with MAX_UPLOAD_MB on the converter.
+	request_body {
+		max_size 200MB
+	}
+
+	reverse_proxy 10.0.0.20:8080 {
+		# Caddy sets X-Forwarded-For/-Proto/-Host itself and drops values the
+		# client sent unless they came via a trusted proxy, so IPs can't be
+		# spoofed. X-Real-IP is the resolved client.
+		header_up X-Real-IP {client_ip}
+
+		# Conversions (especially bulk ZIPs) can take a while.
+		transport http {
+			response_header_timeout 600s
+			dial_timeout 10s
+		}
+	}
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	encode gzip zstd
+}

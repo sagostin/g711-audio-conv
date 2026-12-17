@@ -1,3 +1,3 @@
-module tops-audio-conv
+module g711-audio-conv
 
-go 1.21.3
+go 1.27

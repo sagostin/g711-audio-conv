@@ -28,3 +28,6 @@ conversions/
 
 # Env (secrets)
 .env
+
+# Local binaries
+backend/g711-server

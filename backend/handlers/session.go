@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"os"
 	"strings"
+
+	"g711-audio-conv/middleware"
 )
 
 // SessionResponse is returned by the session endpoint.
@@ -34,29 +36,13 @@ func loadEasterEggIPs() map[string]bool {
 
 // SessionHandler returns session-level flags based on the client's IP.
 // GET /api/session
-func SessionHandler(proxyHeader string) http.HandlerFunc {
+func SessionHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		clientIP := getClientIPFromRequest(r, proxyHeader)
+		clientIP := middleware.ClientIP(r)
 		resp := SessionResponse{
 			EasterEgg: easterEggIPs[clientIP],
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(resp)
 	}
-}
-
-// getClientIPFromRequest extracts the client IP, checking the proxy header first.
-func getClientIPFromRequest(r *http.Request, proxyHeader string) string {
-	if proxyHeader != "" {
-		if forwarded := r.Header.Get(proxyHeader); forwarded != "" {
-			parts := strings.Split(forwarded, ",")
-			return strings.TrimSpace(parts[0])
-		}
-	}
-	addr := r.RemoteAddr
-	// Strip port
-	if idx := strings.LastIndex(addr, ":"); idx != -1 {
-		return addr[:idx]
-	}
-	return addr
 }
